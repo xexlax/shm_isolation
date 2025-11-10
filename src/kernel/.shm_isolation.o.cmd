@@ -1,0 +1,1 @@
+savedcmd_/home/zxy/src/shm/src/kernel/shm_isolation.o := ld -m elf_x86_64 -z noexecstack --no-warn-rwx-segments   -r -o /home/zxy/src/shm/src/kernel/shm_isolation.o @/home/zxy/src/shm/src/kernel/shm_isolation.mod 

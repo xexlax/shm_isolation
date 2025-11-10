@@ -1,0 +1,1 @@
+savedcmd_/home/zxy/src/shm/src/kernel/Module.symvers :=  scripts/mod/modpost -M -m -a      -o /home/zxy/src/shm/src/kernel/Module.symvers -T /home/zxy/src/shm/src/kernel/modules.order -i Module.symvers -e 

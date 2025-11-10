@@ -1,0 +1,45 @@
+共享内存段申请:
+
+通过事先协商的token申请 Memory Slot
+内核提前完成Slot初始化
+内核返回Slot的相关信息:SBase,SSeed,Idx
+
+
+共享内存分配:
+Slot中包含多个固定大小的内存块 sub-slot
+Func(SBase,SSeed,Idx）获取第idx个共享内存块的地址
+
+
+
+共享内存管理
+
+Func(SBase,SSeed,0)获得第0个块
+将第0个块作为共享内存管理的元数据块
+使用bitmap管理sub-slot使用情况
+使用内存分配器管理所有sub-slot的内部内存使用
+进程可按需使用不同内存分配策略管理共享内存
+
+
+Sub-slot释放:
+Lazy模式
+在bitmap中标记释放
+内核异步回收所有空闲subslot的内存
+
+
+Slot释放:
+直接回收整个slot
+内存+页表页
+重随机后加入空间Slot队列，服务下次Slot申请
+
+内存分配大小:
+由共享内存分配器分配，可自由调整粒度
+单次分配的连续内存大小小于一个sub-slot
+
+Sub-slot
+采用固定大小
+系统提供默认大小（e.g., 2MB）
+创建时可配置指定大小
+
+Slot大小扩展
+当一个slot用完时，申请下一个slot
+第一个slot的元数据块中维护共享内存的所有Slot队列
