@@ -26,11 +26,10 @@ gcc -O2 -Wall -o test_alloc test_alloc.c -lpthread
 gcc -O2 -Wall -o test_isolation test_isolation.c -lpthread
 gcc -O2 -Wall -o test_api test_api.c
 gcc -O2 -Wall -o benchmark_baseline benchmark_baseline.c -lrt
+gcc -O2 -Wall -o bench_perf bench_perf.c -lpthread
 cd ..
 
 echo "=== Build Complete ==="
 echo ""
 echo "To load module: sudo insmod kernel/shm_isolation.ko"
 echo "To run tests: ./userspace/test_alloc"
-
-
