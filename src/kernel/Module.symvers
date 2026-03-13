@@ -23,3 +23,6 @@
 0x34686178	shm_unregister_seed	shm_isolation	EXPORT_SYMBOL	
 0xc6d05b0a	shm_check_access	shm_isolation	EXPORT_SYMBOL	
 0xf843f465	shm_cleanup_slot_access	shm_isolation	EXPORT_SYMBOL	
+0x497b156e	shm_mmap_slot_ctx	shm_isolation	EXPORT_SYMBOL	
+0x27b873b8	shm_slot_mmap_size	shm_isolation	EXPORT_SYMBOL	
+0x1c6a90fd	shm_get_vm_ops	shm_isolation	EXPORT_SYMBOL	

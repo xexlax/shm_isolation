@@ -1,0 +1,40 @@
+% 最小示例：仅包含第 2--4 章，用于单独编译或作为主文档参考
+% 编译：xelatex main_chapters.tex（若需参考文献则配合 bibtex）
+
+\documentclass[UTF8, 12pt, openany]{ctexrep}
+\usepackage{geometry}
+\geometry{left=2.5cm, right=2.5cm, top=2.5cm, bottom=2.5cm}
+
+\usepackage{booktabs}
+\usepackage{listings}
+\usepackage{seqsplit}   % 长标识符可断行，避免 \texttt 超出边界
+\usepackage{hyperref}
+
+% 长代码/变量名：允许在下划线等处断行，用于易超出的 \texttt
+\newcommand{\longcode}[1]{\texttt{\seqsplit{#1}}}
+
+\lstset{
+  basicstyle=\ttfamily\small,
+  breaklines=true,
+  breakatwhitespace=false,  % 允许在单词中间断行
+  frame=single,
+  numbers=left,
+  numberstyle=\tiny,
+  literate={\_}{\_\allowbreak}{1},  % 下划线后允许断行
+}
+
+% 若使用 biblatex，取消下面两行并配置 ref.tex 或 .bib 路径
+% \usepackage[style=gb7714-2015, backend=biber]{biblatex}
+% \addbibresource{ref.bib}
+
+\begin{document}
+\tableofcontents
+\clearpage
+
+\include{chapter2_background}
+\include{chapter3_design}
+\include{chapter4_implementation}
+
+% 若使用 biblatex，取消下一行
+% \printbibliography
+\end{document}

@@ -140,11 +140,10 @@ cleanup_chunks:
     }
     
     /* 分配SVMA（Shared Virtual Memory Area）
-     * SVMA是一个大的虚拟地址空间，包含所有slot
-     * 使用vmalloc分配，因为不需要物理连续性
+     * 使用 SHM_SVMA_ALLOC_SIZE（512MB），避免 vmalloc 过大导致 insmod 报 Cannot allocate memory
      */
     {
-        g_shm_pool->svma_size = SHM_SVMA_SIZE;
+        g_shm_pool->svma_size = SHM_SVMA_ALLOC_SIZE;
         g_shm_pool->svma_base = vmalloc(g_shm_pool->svma_size);
         if (!g_shm_pool->svma_base) {
             pr_err("SHM: Failed to allocate SVMA\n");
@@ -202,7 +201,7 @@ cleanup_chunks:
     /* 初始化Slot数组 */
     {
         int i;
-        for (i = 0; i < SHM_MAX_SLOTS; i++) {
+        for (i = 0; i < SHM_SVMA_NUM_SLOTS; i++) {
             g_shm_pool->slots[i].slot_id = i;
             g_shm_pool->slots[i].seed = 0;
             g_shm_pool->slots[i].base_addr = 0;

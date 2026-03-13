@@ -14,6 +14,8 @@
 #include <linux/slab.h>
 #include <linux/ioctl.h>
 #include <linux/sched.h>
+#include <linux/version.h>
+#include <linux/mm.h>
 
 #define SHM_DEVICE_NAME "shm_isolation"
 #define SHM_DEVICE_CLASS "shm"
@@ -76,6 +78,37 @@ static int shm_release(struct inode *inode, struct file *file)
 {
     pr_info("SHM: Device closed\n");
     return 0;
+}
+
+static int shm_mmap(struct file *file, struct vm_area_struct *vma)
+{
+	unsigned long size = vma->vm_end - vma->vm_start;
+	unsigned long slot_size = shm_slot_mmap_size();
+	unsigned long offset_bytes;
+	u32 slot_id;
+	struct shm_mmap_ctx *ctx;
+	int ret;
+
+	/* 按页对齐，且只允许映射整 slot */
+	if (size == 0 || size > slot_size)
+		return -EINVAL;
+	offset_bytes = (unsigned long)vma->vm_pgoff << PAGE_SHIFT;
+	slot_id = (u32)(offset_bytes / slot_size);
+	if (offset_bytes != slot_id * slot_size)
+		return -EINVAL;
+
+	ctx = kmalloc(sizeof(*ctx), GFP_KERNEL);
+	if (!ctx)
+		return -ENOMEM;
+	ret = shm_mmap_slot_ctx(ctx, slot_id);
+	if (ret != 0) {
+		kfree(ctx);
+		return ret;
+	}
+
+	vma->vm_ops = shm_get_vm_ops();
+	vma->vm_private_data = ctx;
+	return 0;
 }
 
 static long shm_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
@@ -196,6 +229,7 @@ static const struct file_operations shm_fops = {
     .owner = THIS_MODULE,
     .open = shm_open,
     .release = shm_release,
+    .mmap = shm_mmap,
     .unlocked_ioctl = shm_ioctl,
 };
 
@@ -226,23 +260,29 @@ int __init shm_device_init(void)
         return ret;
     }
     
-    /* 创建设备类 */
+    /* 创建设备类（6.4+ 单参数，旧内核双参数） */
+#if (LINUX_VERSION_CODE >= KERNEL_VERSION(6, 4, 0))
     shm_class = class_create(SHM_DEVICE_CLASS);
+#else
+    shm_class = class_create(THIS_MODULE, SHM_DEVICE_CLASS);
+#endif
     if (IS_ERR(shm_class)) {
-        pr_err("SHM: Failed to create device class\n");
+        ret = PTR_ERR(shm_class);
+        pr_err("SHM: Failed to create device class, err=%d\n", ret);
         cdev_del(&shm_cdev);
         unregister_chrdev_region(dev, 1);
-        return PTR_ERR(shm_class);
+        return ret;
     }
     
-    /* 创建设备文件 */
-    shm_device = device_create(shm_class, NULL, dev, NULL, SHM_DEVICE_NAME);
+    /* 创建设备文件（使用格式字符串，兼容部分内核） */
+    shm_device = device_create(shm_class, NULL, dev, NULL, "%s", SHM_DEVICE_NAME);
     if (IS_ERR(shm_device)) {
-        pr_err("SHM: Failed to create device\n");
+        ret = PTR_ERR(shm_device);
+        pr_err("SHM: Failed to create device, err=%d\n", ret);
         class_destroy(shm_class);
         cdev_del(&shm_cdev);
         unregister_chrdev_region(dev, 1);
-        return PTR_ERR(shm_device);
+        return ret;
     }
     
     pr_info("SHM: Device created: /dev/%s (major %d)\n", 

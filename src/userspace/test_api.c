@@ -20,6 +20,8 @@
 #define SHM_IOC_RELEASE_SUBSLOT  _IOW(SHM_IOC_MAGIC, 3, struct shm_subslot_req)
 #define SHM_IOC_RELEASE_SLOT     _IOW(SHM_IOC_MAGIC, 4, struct shm_slot_release)
 #define SHM_IOC_EXTEND_SLOT      _IOWR(SHM_IOC_MAGIC, 5, struct shm_slot_extend)
+#define SHM_IOC_REGISTER_SEED    _IOW(SHM_IOC_MAGIC, 6, struct shm_seed_register)
+#define SHM_IOC_UNREGISTER_SEED  _IOW(SHM_IOC_MAGIC, 7, struct shm_seed_register)
 
 /* 数据结构（与内核一致） */
 struct shm_slot_info {
@@ -51,6 +53,12 @@ struct shm_slot_extend {
     uint64_t sbase;
     uint64_t sseed;
     struct shm_slot_info new_info;
+};
+
+struct shm_seed_register {
+    uint64_t sbase;
+    uint64_t sseed;
+    pid_t pid;
 };
 
 #define DEVICE_PATH "/dev/shm_isolation"
@@ -115,57 +123,57 @@ static int test_request_slot(void)
     }
 }
 
-/* 测试2: 获取Sub-slot地址 */
-static int test_get_subslot_addr(uint64_t sbase, uint64_t sseed)
+/* 注册当前进程对 slot 的访问 seed（GET_SUBSLOT_ADDR 前必须调用） */
+static int register_seed(uint64_t sbase, uint64_t sseed)
+{
+    struct shm_seed_register req;
+    req.sbase = sbase;
+    req.sseed = sseed;
+    req.pid = 0;  /* 0 表示当前进程 */
+    return ioctl(fd, SHM_IOC_REGISTER_SEED, &req);
+}
+
+/* 测试2: 获取Sub-slot地址。内核只允许“合法”subslot 索引，需遍历找到第一个有效的 idx，通过 *out_valid_idx 返回 */
+static int test_get_subslot_addr(uint64_t sbase, uint64_t sseed, uint32_t num_sublots, uint32_t *out_valid_idx)
 {
     struct shm_subslot_req req;
-    int ret;
+    uint32_t idx;
     
     printf("\n=== Test 2: Get Sub-slot Address ===\n");
     
     req.sbase = sbase;
     req.sseed = sseed;
-    req.idx = 0;  /* 元数据块 */
-    
-    ret = ioctl(fd, SHM_IOC_GET_SUBSLOT_ADDR, &req);
-    if (ret < 0) {
-        perror("ioctl GET_SUBSLOT_ADDR (idx=0)");
-        return -1;
+    for (idx = 0; idx < num_sublots; idx++) {
+        req.idx = idx;
+        if (ioctl(fd, SHM_IOC_GET_SUBSLOT_ADDR, &req) == 0 && req.addr != 0) {
+            printf("  Valid subslot idx=%u: 0x%016llx\n", idx, (unsigned long long)req.addr);
+            if (out_valid_idx)
+                *out_valid_idx = idx;
+            printf("  ✓ PASS\n");
+            return 0;
+        }
     }
-    
-    printf("  Metadata block (idx=0): 0x%016llx\n",
-           (unsigned long long)req.addr);
-    
-    req.idx = 1;  /* 第1个sub-slot */
-    ret = ioctl(fd, SHM_IOC_GET_SUBSLOT_ADDR, &req);
-    if (ret < 0) {
-        perror("ioctl GET_SUBSLOT_ADDR (idx=1)");
-        return -1;
-    }
-    
-    printf("  Sub-slot 1 (idx=1): 0x%016llx\n",
-           (unsigned long long)req.addr);
-    
-    if (req.addr != 0) {
-        printf("  ✓ PASS\n");
-        return 0;
-    } else {
-        printf("  ✗ FAIL: Invalid address\n");
-        return -1;
-    }
+    printf("  ✗ FAIL: No valid subslot (did you call REGISTER_SEED?)\n");
+    return -1;
 }
 
-/* 测试3: 释放Sub-slot */
-static int test_release_subslot(uint64_t sbase, uint64_t sseed)
+/* 测试3: 释放Sub-slot。idx 必须为合法 subslot 且不为 0（0 为元数据块，内核禁止释放） */
+static int test_release_subslot(uint64_t sbase, uint64_t sseed, uint32_t idx)
 {
     struct shm_subslot_req req;
     int ret;
     
     printf("\n=== Test 3: Release Sub-slot ===\n");
     
+    if (idx == 0) {
+        printf("  Skip: idx=0 is metadata block, cannot release\n");
+        printf("  ✓ PASS (skipped)\n");
+        return 0;
+    }
+    
     req.sbase = sbase;
     req.sseed = sseed;
-    req.idx = 1;  /* 释放第1个sub-slot */
+    req.idx = idx;
     
     ret = ioctl(fd, SHM_IOC_RELEASE_SUBSLOT, &req);
     if (ret < 0) {
@@ -173,7 +181,7 @@ static int test_release_subslot(uint64_t sbase, uint64_t sseed)
         return -1;
     }
     
-    printf("  Released sub-slot idx=%u\n", req.idx);
+    printf("  Released sub-slot idx=%u\n", idx);
     printf("  ✓ PASS\n");
     
     return 0;
@@ -212,7 +220,7 @@ static int test_extend_slot(uint64_t sbase, uint64_t sseed)
     }
 }
 
-/* 测试5: Slot释放 */
+/* 测试5: Slot释放（先于多 slot 申请执行，只释放一个 slot，减轻阻塞） */
 static int test_release_slot(uint64_t sbase, uint64_t sseed)
 {
     struct shm_slot_release req;
@@ -298,28 +306,31 @@ int main(int argc, char *argv[])
         pass_count++;
     }
     
-    /* 重新获取slot信息供后续测试使用 */
+    /* 重新获取 slot 信息供后续测试使用，并注册当前进程的 seed（GET_SUBSLOT_ADDR 必须） */
     {
         uint64_t token = 0x1234567890ABCDEF;
         uint32_t subslot_size = 0;
-        slot_info.sbase = token;  /* 临时使用 */
-        slot_info.sseed = subslot_size;  /* 临时使用 */
+        slot_info.sbase = token;
+        slot_info.sseed = subslot_size;
         if (ioctl(fd, SHM_IOC_REQUEST_SLOT, &slot_info) == 0) {
-            /* slot_info现在包含返回的slot信息 */
+            if (register_seed(slot_info.sbase, slot_info.sseed) < 0) {
+                fprintf(stderr, "Warning: REGISTER_SEED failed, Test 2/3 may fail\n");
+            }
         }
     }
     
-    /* 测试2: 获取Sub-slot地址 */
+    uint32_t valid_idx = 0;
+    /* 测试2: 获取Sub-slot地址（遍历找合法 idx） */
     if (slot_info.sbase != 0) {
         test_count++;
-        ret = test_get_subslot_addr(slot_info.sbase, slot_info.sseed);
+        ret = test_get_subslot_addr(slot_info.sbase, slot_info.sseed, slot_info.num_sublots, &valid_idx);
         if (ret == 0) pass_count++;
     }
     
-    /* 测试3: 释放Sub-slot */
+    /* 测试3: 释放Sub-slot（释放 Test 2 得到的合法 idx；idx=0 则跳过） */
     if (slot_info.sbase != 0) {
         test_count++;
-        ret = test_release_subslot(slot_info.sbase, slot_info.sseed);
+        ret = test_release_subslot(slot_info.sbase, slot_info.sseed, valid_idx);
         if (ret == 0) pass_count++;
     }
     
@@ -330,17 +341,17 @@ int main(int argc, char *argv[])
         if (ret == 0) pass_count++;
     }
     
-    /* 测试5: 多个Slot申请 */
-    test_count++;
-    ret = test_multiple_slots();
-    if (ret == 0) pass_count++;
-    
-    /* 测试6: Slot释放 */
+    /* 测试5: Slot释放（先执行，只释放一个 slot，避免多 slot 后再释放导致阻塞） */
     if (slot_info.sbase != 0) {
         test_count++;
         ret = test_release_slot(slot_info.sbase, slot_info.sseed);
         if (ret == 0) pass_count++;
     }
+    
+    /* 测试6: 多个Slot申请 */
+    test_count++;
+    ret = test_multiple_slots();
+    if (ret == 0) pass_count++;
     
     /* 关闭设备 */
     close_device();

@@ -6,6 +6,7 @@
 #include <linux/rwsem.h>
 #include <linux/list.h>
 #include <linux/rbtree.h>
+#include <linux/mm.h>
 
 /* 配置参数 */
 #define SHM_DEFAULT_SUBSLOT_SIZE (2 * 1024 * 1024)  /* 默认2MB subslot大小 */
@@ -13,8 +14,11 @@
 #define SHM_VALID_SUBSLOTS_RATIO 0.2                 /* 合法subslot比例：20% */
 #define SHM_VALID_SUBSLOTS_MIN 2                     /* 最少合法subslot数 */
 #define SHM_POOL_SIZE           (1024 * 1024 * 1024)  /* 1GB 共享内存池（SMR） */
-#define SHM_SVMA_SIZE          (SHM_MAX_SLOTS * SHM_DEFAULT_SLOT_SUBSLOTS * SHM_DEFAULT_SUBSLOT_SIZE)  /* SVMA大小：所有slot的虚拟地址空间 */
-#define SHM_MAX_SLOTS           1024            /* 最大Slot数量 */
+#define SHM_SVMA_SIZE          (SHM_MAX_SLOTS * SHM_DEFAULT_SLOT_SUBSLOTS * SHM_DEFAULT_SUBSLOT_SIZE)  /* 逻辑 SVMA 大小（仅用于文档） */
+/* 实际 vmalloc 分配大小，避免 insmod 报 Cannot allocate memory（40GB 过大） */
+#define SHM_SVMA_ALLOC_SIZE     (512ULL * 1024 * 1024)   /* 512MB */
+#define SHM_SVMA_NUM_SLOTS      ((u32)(SHM_SVMA_ALLOC_SIZE / (SHM_DEFAULT_SLOT_SUBSLOTS * SHM_DEFAULT_SUBSLOT_SIZE)))  /* 约 12 个 slot */
+#define SHM_MAX_SLOTS           1024            /* 最大 Slot 数量（数组维度）；实际可用为 SHM_SVMA_NUM_SLOTS */
 #define SHM_REDZONE_SIZE        (2 * 1024)      /* 2KB RedZone大小 */
 #define SHM_SPARSITY_TARGET     1e-5            /* 稀疏度目标：10^-5 */
 #define SHM_MAX_TOKEN_SIZE      64              /* Token最大长度 */
@@ -130,6 +134,7 @@ int shm_extend_slot(u64 sbase, u64 sseed, struct shm_slot_info *new_info);
 
 /* 地址映射接口 */
 u64 shm_map_physical_to_virtual(u64 physical_addr, u64 seed, u32 target_slot_id);
+u64 shm_map_physical_to_virtual_at(u64 physical_addr, u64 seed, u32 slot_id, u32 subslot_idx);
 u64 shm_map_virtual_to_physical(u64 virtual_addr);
 void shm_unmap_physical(u64 physical_addr);
 void shm_mapping_cleanup(void);
@@ -141,6 +146,14 @@ int shm_register_seed(u64 sbase, u64 sseed, pid_t pid);
 int shm_unregister_seed(u64 sbase, u64 sseed, pid_t pid);
 u64 shm_check_access(u64 sbase, u64 sseed, pid_t pid);
 void shm_cleanup_slot_access(struct shm_slot *slot);
+
+/* mmap / 缺页与 RedZone（shm_fault.c） */
+struct shm_mmap_ctx {
+	u32 slot_id;
+};
+int shm_mmap_slot_ctx(struct shm_mmap_ctx *ctx, u32 slot_id);
+unsigned long shm_slot_mmap_size(void);
+const struct vm_operations_struct *shm_get_vm_ops(void);
 
 /* 兼容旧接口（保留） */
 shm_handle_t shm_alloc(u64 size, pid_t pid);

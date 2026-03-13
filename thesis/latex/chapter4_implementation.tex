@@ -1,0 +1,179 @@
+% 第四章 具体实现
+% 使用方式：在主文档中 \include{latex/chapter4_implementation} 或 \input{latex/chapter4_implementation}
+
+\chapter{具体实现}
+\label{ch:implementation}
+
+本章按模块介绍高性能细粒度强隔离共享内存系统的内核与用户态具体实现，包括内存池管理、地址映射、访问控制、Slot/Subslot API、缺页处理与 RedZone、字符设备驱动以及用户态调用方式。各模块对应源码与第三章给出的架构和接口一致，实现细节以当前代码为准，便于与实验与评估章节衔接。
+
+\section{实现架构与代码组织}
+
+\subsection{内核模块划分}
+
+内核实现以 Linux 内核模块形式组织，主要源文件包括：
+
+\begin{itemize}
+\item \textbf{shm\_core.h} \\
+公共头文件，定义 Slot/Subslot、Pool、ProcessAccess 等核心数据结构，以及各模块对外 API 声明与配置常量（如 \longcode{SHM\_DEFAULT\_SUBSLOT\_SIZE}、\longcode{SHM\_VALID\_SUBSLOTS\_RATIO}、\longcode{SHM\_SVMA\_ALLOC\_SIZE} 等）。
+
+\item \textbf{shm\_pool.c} \\
+共享内存池管理：物理内存池（SMR）的分配与释放、SVMA 的 vmalloc 预留、Subslot 级 bitmap、连续 Subslot 分配/释放与物理地址查询。
+
+\item \textbf{shm\_mapping.c} \\
+地址随机化与映射：物理地址到 SVMA 虚拟地址的映射、双向红黑树维护、SVMA 段（per-slot）的分配与释放。
+
+\item \textbf{shm\_access\_control.c} \\
+进程--Slot 权限：process\_tree 的增删查、REGISTER\_SEED/UNREGISTER\_SEED 实现、shm\_check\_access 供 GET\_SUBSLOT\_ADDR 调用。
+
+\item \textbf{shm\_api.c} \\
+Slot/Subslot 业务逻辑：REQUEST\_SLOT、GET\_SUBSLOT\_ADDR、RELEASE\_SUBSLOT、RELEASE\_SLOT、EXTEND\_SLOT，以及合法索引生成、元数据块初始化、Token--Slot 映射。
+
+\item \textbf{shm\_fault.c} \\
+缺页处理与 RedZone 检测：为 mmap 的 Slot 提供 \texttt{vm\_ops->fault}，合法区间按需插入物理页，Slot 末尾 RedZone 区间返回 \longcode{VM\_FAULT\_SIGSEGV}；并导出 \longcode{shm\_mmap\_slot\_ctx}、\longcode{shm\_slot\_mmap\_size}、\longcode{shm\_get\_vm\_ops} 供设备 mmap 使用。
+
+\item \textbf{shm\_device.c} \\
+字符设备与 IOCTL：设备注册、open/release、ioctl 分发与 copy\_from\_user/copy\_to\_user；并支持 mmap，按 slot\_id 映射 Slot，使用 shm\_fault 提供的 vm\_ops。
+
+\item \textbf{shm\_isolation-main.c} \\
+模块入口：init 时依次初始化 pool、mapping、access\_control、device；exit 时逆序清理。
+\end{itemize}
+
+各模块通过 shm\_core.h 中的 extern 声明与函数调用协作，避免循环依赖；锁与并发策略在各自模块内局部化，如 pool 使用 pool\_lock，mapping 使用 mapping\_lock，Slot 使用 per-slot rwsem。
+
+\subsection{配置常量与可调参数}
+
+实现中与接口、性能、隔离相关的关键常量集中在 shm\_core.h，例如：
+
+\begin{itemize}
+\item \textbf{\seqsplit{SHM\_DEFAULT\_SUBSLOT\_SIZE}}：默认 Subslot 大小，2MB，与页表大页或分配粒度对齐，便于减少 TLB 与碎片。
+\item \textbf{\seqsplit{SHM\_DEFAULT\_SLOT\_SUBSLOTS}}：每个 Slot 包含的 Subslot 数量（如 20），决定单 Slot 容量与合法索引规模。
+\item \textbf{\seqsplit{SHM\_VALID\_SUBSLOTS\_RATIO}}：合法 Subslot 比例（如 0.2），与 \longcode{SHM\_VALID\_SUBSLOTS\_MIN} 一起决定合法索引数量，影响稀疏度与攻击面。
+\item \textbf{\seqsplit{SHM\_POOL\_SIZE}}：物理内存池总大小（如 1GB），影响可同时存活的 Slot/Subslot 数量。
+\item \textbf{\seqsplit{SHM\_SVMA\_ALLOC\_SIZE}}：SVMA 实际 vmalloc 大小（如 512MB），受内核 vmalloc 限制，决定 \longcode{SHM\_SVMA\_NUM\_SLOTS} 与最大并发 Slot 数。
+\end{itemize}
+
+这些参数可根据部署环境与安全策略调优，在实验章节中可给出不同配置下的性能与隔离效果。
+
+\section{内存池管理模块（shm\_pool）}
+
+\subsection{职责与对外接口}
+
+内存池模块负责：（1）在模块加载时预分配一块连续的物理内存区域（SMR），作为所有 Subslot 的物理后备；（2）预留一块内核虚拟地址空间（SVMA），用于将物理 Subslot 映射到「稀疏」虚拟位置；（3）以 Subslot 为单位管理 SMR 的分配与释放，提供 alloc\_contiguous\_sublots、free\_contiguous\_sublots、get\_subslot\_physical\_addr 供上层使用。
+
+对外接口包括：\texttt{int shm\_pool\_init(void)} 分配 g\_shm\_pool 结构、SMR、SVMA 与相关 bitmap，初始化空闲队列与 Token 树，并初始化 Slot 数组（refcount=0）；\texttt{void shm\_pool\_cleanup(void)} 释放 SVMA、SMR 与 pool 结构；\texttt{int alloc\_contiguous\_sublots(u32 count)} 在 SMR 的 bitmap 中分配 count 个连续 Subslot，返回起始 Subslot ID，失败返回负数；\texttt{void free\_contiguous\_sublots(u32 start\_id, u32 count)} 将对应区间 bitmap 位清零；\texttt{void *get\_subslot\_physical\_addr(u32 subslot\_id)} 根据 Subslot ID 计算其在 SMR 中的物理地址并返回。
+
+\subsection{物理内存池（SMR）分配策略}
+
+SMR 的分配采用「大块优先、分块降级」的策略，以兼顾连续性与可分配性：
+
+\begin{enumerate}
+\item \textbf{优先尝试 alloc\_pages 大块} \\
+按从大到小 order 尝试分配，例如从可表示 SHM\_POOL\_SIZE 的 order 向下到 0；单次分配块大小受 MAX\_PAGE\_CHUNKS（如 256）限制，避免块数过多。每成功分配一块，记录其虚拟地址、物理地址、order 与页数到静态数组 page\_chunks；全部成功后，将首块地址记为 g\_shm\_pool->physical\_base（实际使用中可能以虚拟地址访问，依平台而定）。
+
+\item \textbf{降级为 vmalloc} \\
+若大块 alloc\_pages 无法满足（如内存碎片导致连续物理页不足），则使用 vmalloc(SHM\_POOL\_SIZE) 分配一整块内核虚拟区；此时 physical\_base 的语义可能为 0 或仅作标识，物理连续性不再保证，但 Subslot 仍按固定大小划分，通过偏移计算「逻辑」物理地址供 mapping 使用。
+\end{enumerate}
+
+实现中通过 num\_chunks 区分两种策略：num\_chunks>0 表示使用 page\_chunks 释放；否则在 cleanup 时 vfree physical\_base。这样在多数服务器环境下可优先获得连续物理内存，在嵌入式或内存紧张环境下仍能降级运行。
+
+\subsection{Subslot 与 Bitmap}
+
+Subslot 数量为 \texttt{num\_sublots = SHM\_POOL\_SIZE / SHM\_DEFAULT\_SUBSLOT\_SIZE}。Bitmap 长度为 BITS\_TO\_LONGS(num\_sublots)，每位对应一个 Subslot；alloc\_contiguous\_sublots 在 bitmap 中寻找连续 count 个 0 位并置 1，返回起始下标；free\_contiguous\_sublots 将对应位清 0。get\_subslot\_physical\_addr(subslot\_id) 根据 subslot\_id 与 Subslot 大小计算相对 SMR 的偏移，再结合 g\_shm\_pool->physical\_base（或 page\_chunks 的物理基址）得到物理地址；若使用 vmalloc 路径，则返回的是内核虚拟地址，供 mapping 建立页表时使用。
+
+\subsection{SVMA 预留与 Slot 区间}
+
+在 shm\_pool\_init 中，除 SMR 外还会执行：\texttt{g\_shm\_pool->svma\_base = vmalloc(SHM\_SVMA\_ALLOC\_SIZE)}，\texttt{g\_shm\_pool->svma\_size = SHM\_SVMA\_ALLOC\_SIZE}，以及分配 svma\_bitmap（按 SHM\_MAX\_SLOTS 或 SHM\_SVMA\_NUM\_SLOTS 计算），用于记录哪些 Slot 占用了 SVMA 区间。每个 Slot 在 SVMA 内占据的区间为 [svma\_base + slot\_id * slot\_size, svma\_base + (slot\_id+1) * slot\_size)，其中 slot\_size = SHM\_DEFAULT\_SLOT\_SUBSLOTS * SHM\_DEFAULT\_SUBSLOT\_SIZE。Slot 的分配与释放（即 SVMA 区间的占用）在 shm\_mapping 与 shm\_api 中通过 shm\_alloc\_slot\_svma(slot\_id) / shm\_free\_slot\_svma(slot\_id) 与 pool 的 svma\_bitmap 配合完成。
+
+\section{地址映射模块（shm\_mapping）}
+
+\subsection{职责与数据结构}
+
+地址映射模块实现「物理 Subslot 地址 $\to$ SVMA 内虚拟地址」的随机化映射，并维护双向查询，供缺页或后续 RedZone 扩展使用。核心数据结构包括：\textbf{struct shm\_addr\_mapping}（物理地址、虚拟地址、slot\_id、subslot\_idx，按物理地址组织在红黑树 physical\_to\_virtual\_tree 中）；\textbf{struct shm\_addr\_reverse\_mapping}（虚拟地址、物理地址、slot\_id、subslot\_idx，按虚拟地址组织在 virtual\_to\_physical\_tree 中）。两棵树由 mapping\_lock 保护，保证插入、删除与查找的原子性。
+
+\subsection{稀疏虚拟地址计算}
+
+将物理页映射到 SVMA 时，需确定「映射到哪个 Slot 的哪个合法 Subslot 位置」。当前主路径在 shm\_api 的 REQUEST\_SLOT 流程中，对每个物理 Subslot 调用 \texttt{shm\_map\_physical\_to\_virtual\_at(phys\_addr, seed, slot\_id, subslot\_idx)}，即已确定 slot\_id 与 subslot\_idx（按顺序 0..num\_sublots-1）。mapping 模块内的 \texttt{calculate\_sparse\_virtual\_addr} 根据 slot 在 SVMA 的基址、subslot\_idx 与 subslot\_size 计算该 Subslot 在 SVMA 内的虚拟地址，并可加入基于 seed 与哈希的小范围随机偏移，使同一 Slot 内不同 Subslot 的虚拟地址在段内非连续，增强随机化效果。计算公式形如：\texttt{virtual\_addr = slot\_svma\_base + subslot\_idx * subslot\_size + (hash \% (subslot\_size/16))}，其中 hash 由 physical\_addr、seed、slot\_id、subslot\_idx 混合得到，保证可复现且分布均匀。
+
+\subsection{映射的建立与解除}
+
+\textbf{建立映射}：\texttt{shm\_map\_physical\_to\_virtual\_at} 在计算得到 virtual\_addr 后，调用 insert\_physical\_mapping 与 insert\_virtual\_mapping 将 (physical\_addr, virtual\_addr, slot\_id, subslot\_idx) 分别插入两棵红黑树。
+
+\textbf{解除映射}：\texttt{shm\_unmap\_physical(physical\_addr)} 在 physical\_to\_virtual\_tree 中查找 physical\_addr，得到 virtual\_addr 与 slot/subslot\_idx，再从 virtual\_to\_physical\_tree 中删除对应节点，并释放两个节点结构。
+
+\subsection{SVMA 段管理}
+
+\texttt{shm\_alloc\_slot\_svma(slot\_id)} 在 pool 的 svma\_bitmap 中标记 slot\_id 已占用，并返回该 Slot 在 SVMA 的基址（用于填写 slot->base\_addr）。\texttt{shm\_free\_slot\_svma(slot\_id)} 在释放该 Slot 所有物理映射后，清除 svma\_bitmap 对应位。这样 SVMA 的区间与 Slot 一一对应，不会重叠，便于管理和后续按 Slot 做 RedZone 或权限划分。
+
+\section{访问控制模块（shm\_access\_control）}
+
+\subsection{进程--Slot 权限表示}
+
+每个 Slot 持有一棵红黑树 process\_tree，节点类型为 struct shm\_process\_access，包含 pid、slot\_id、seed。同一 Slot 下按 pid 排序，保证查找与插入为 $O(\log N)$。\textbf{注册}：\texttt{shm\_register\_seed(sbase, sseed, pid)} 通过 sbase/sseed 找到对应 Slot，然后在该 Slot 的 process\_tree 中插入或更新 (pid, slot\_id, seed)；若 pid 为 0 则使用 current->pid。\textbf{注销}：\texttt{shm\_unregister\_seed(sbase, sseed, pid)} 在对应 Slot 的 process\_tree 中删除该 pid 的节点。\textbf{校验}：\texttt{shm\_check\_access(sbase, sseed, pid)} 在找到 Slot 后，在 process\_tree 中查找 pid；若存在且节点中的 seed 与 sseed 一致则返回该 seed（非 0），否则返回 0 表示无权限。
+
+\subsection{与 GET\_SUBSLOT\_ADDR 的集成}
+
+在 shm\_api 的 \texttt{shm\_get\_subslot\_addr(sbase, sseed, idx)} 中，在根据 sbase/sseed 找到 Slot 后，先调用 \texttt{shm\_check\_access(sbase, sseed, current->pid)}；若返回 0，则直接返回 NULL，不暴露任何地址信息。仅当返回非 0 且与 sseed 一致时，才继续检查 idx 是否在合法索引集合内、是否已在 subslot\_bitmap 中分配，最后计算并返回虚拟地址。这样，未注册进程无法通过猜测 sbase/sseed 或 idx 获得有效地址，实现显式授权与最小权限。
+
+\subsection{Slot 释放时的清理}
+
+当 RELEASE\_SLOT 被调用时，在回收 Slot 的物理与 SVMA 资源之前，需调用 \texttt{shm\_cleanup\_slot\_access(slot)}，遍历该 Slot 的 process\_tree 并释放所有节点，避免悬空指针与资源泄漏。该函数在 shm\_access\_control 中实现，由 shm\_api 的 release 路径调用。
+
+\section{Slot/Subslot API 与合法索引（shm\_api）}
+
+\subsection{REQUEST\_SLOT 流程}
+
+\texttt{shm\_request\_slot(token, subslot\_size, info)} 的主要步骤为：（1）查找或分配 Slot：若 token 已在 token\_tree 中存在则直接返回对应 Slot 的 info，否则在 Slot 数组中找一个 refcount==0 的 slot\_id。（2）分配物理 Subslot：调用 alloc\_contiguous\_sublots(num\_sublots)，得到 physical\_subslot\_base；若失败则返回 -ENOSPC。（3）生成 Seed 与合法索引：调用 get\_random\_bytes 生成 64 位 seed；调用 generate\_valid\_indices(slot) 根据 seed 与 num\_sublots 计算 num\_valid\_sublots 与 valid\_indices/valid\_bitmap（如 20\% 比例、最少 2 个合法索引），保证合法集合确定且可复现。（4）分配 SVMA 区间：调用 shm\_alloc\_slot\_svma(slot\_id)，得到 slot->base\_addr。（5）建立物理到虚拟映射：对每个 subslot\_idx in [0, num\_sublots-1]，取物理地址并调用 shm\_map\_physical\_to\_virtual\_at，将物理页映射到该 Slot 在 SVMA 内对应位置（含随机偏移）。（6）初始化元数据块：init\_slot\_metadata(slot) 分配 subslot\_bitmap（存于内核），并将 idx=0 标记为已使用。（7）建立 Token 映射：insert\_token\_slot(token, slot\_id)。（8）填写 info 并返回。
+
+其中，合法索引生成采用「哈希+冲突避免」：对每个合法槽位，用 seed 与索引混合做哈希得到 [0, num\_sublots-1] 内的下标，若重复则线性探测或重试，最终得到 num\_valid\_sublots 个不重复的合法 idx，并设置 valid\_bitmap。这样 GET\_SUBSLOT\_ADDR 时仅当 idx 在 valid\_bitmap 内才返回地址，否则返回 NULL，实现稀疏访问。
+
+\subsection{GET\_SUBSLOT\_ADDR 与权限、合法索引校验}
+
+\texttt{shm\_get\_subslot\_addr(sbase, sseed, idx)} 的步骤为：（1）find\_slot\_by\_base\_seed(sbase, sseed) 找到 Slot；（2）shm\_check\_access(sbase, sseed, current->pid) 校验权限；（3）检查 idx < num\_sublots 且 subslot\_bitmap 有效；（4）is\_valid\_subslot(slot, idx) 检查 idx 在 valid\_bitmap 中；（5）返回 (void *)(slot->base\_addr + idx * subslot\_size)。所有校验失败均返回 NULL，不区分「无权限」与「非法索引」，避免信息泄露。
+
+\subsection{RELEASE\_SUBSLOT 与 RELEASE\_SLOT}
+
+RELEASE\_SUBSLOT 仅清除 subslot\_bitmap 中 idx 对应的位，不调用 free\_contiguous\_sublots，实现 Lazy 释放；idx=0 禁止释放。RELEASE\_SLOT 则：解除该 Slot 所有物理到虚拟的映射；free\_contiguous\_sublots(physical\_subslot\_base, num\_sublots)；shm\_cleanup\_slot\_access(slot)；shm\_free\_slot\_svma(slot\_id)；remove\_token\_slot(token)；清理 valid\_indices/valid\_bitmap 与 subslot\_bitmap；将 refcount 置 0 并将 Slot 放入空闲队列。这样 Slot 可被后续 REQUEST\_SLOT 复用。
+
+\subsection{EXTEND\_SLOT}
+
+EXTEND\_SLOT(sbase, sseed, new\_info) 根据 sbase/sseed 找到原 Slot，使用同一 token 申请新 Slot（与 REQUEST\_SLOT 逻辑类似，但 token 从原 Slot 读取）；将新 Slot 的信息写入 new\_info。新 Slot 的 subslot\_size 与原 Slot 一致，由调用方或内部记录保证。
+
+\section{缺页处理与 RedZone（shm\_fault）}
+
+\subsection{职责与接口}
+
+缺页与 RedZone 模块为通过设备 mmap 映射的 Slot 提供按需建映射与越界拦截：当用户态访问 Slot 内尚未建立页表映射的地址时，内核会调用该 VMA 绑定的 \texttt{vm\_ops->fault}（即 \texttt{shm\_fault}）。若访问偏移落在合法区，则从 SVMA 取得对应物理页并调用 \texttt{vm\_insert\_page} 插入当前进程页表；若落在 RedZone 内，则返回 \texttt{VM\_FAULT\_SIGSEGV}，进程收到 SIGSEGV，从而在 MMU 层拦截越界访问。
+
+对外接口包括：\longcode{shm\_mmap\_slot\_ctx(ctx, slot\_id)} 在 mmap 时根据 slot\_id 填充上下文并校验当前进程对该 Slot 的访问权限（内部调用 \longcode{shm\_check\_access}），供设备 mmap 使用；\longcode{shm\_slot\_mmap\_size()} 返回单个 Slot 的 mmap 大小（与 SVMA 中单 Slot 逻辑大小一致）；\longcode{shm\_get\_vm\_ops()} 返回包含 \texttt{.fault = shm\_fault} 与 \texttt{.close = shm\_vm\_close} 的 \longcode{vm\_operations\_struct}，设备在建立 VMA 时挂载到 vma->vm\_ops。
+
+\subsection{RedZone 判定与 fault 流程}
+
+Slot 的逻辑大小由 \longcode{SHM\_SLOT\_SIZE\_BYTES}（即 \longcode{SHM\_DEFAULT\_SLOT\_SUBSLOTS * SHM\_DEFAULT\_SUBSLOT\_SIZE}）界定。RedZone 为 Slot 末尾 \longcode{SHM\_REDZONE\_SIZE}（2KB）字节：即当 \longcode{offset\_in\_slot >= SHM\_SLOT\_SIZE\_BYTES - SHM\_REDZONE\_SIZE} 时视为落在 RedZone。\longcode{shm\_fault} 中根据 fault 地址相对 VMA 起始的偏移得到 \texttt{offset\_in\_slot}，若落在 RedZone 或超出 Slot 范围则直接返回 \longcode{VM\_FAULT\_SIGSEGV}；否则根据 ctx 中的 slot\_id 找到对应 Slot，用 \texttt{slot->base\_addr + offset\_in\_slot} 得到 SVMA 内核虚拟地址，经 \longcode{vmalloc\_to\_page} 取得 struct page，再以 \longcode{vm\_insert\_page(vma, fault\_address, page)} 插入页表并返回 \longcode{VM\_FAULT\_NOPAGE}（或 0，依内核版本）。VMA 的 vm\_private\_data 指向 mmap 时分配的 \longcode{shm\_mmap\_ctx}，在 vm\_close 时释放。
+
+\subsection{与设备 mmap 的配合}
+
+设备在 \longcode{shm\_mmap} 中根据文件偏移计算 slot\_id（如 \texttt{offset / slot\_size}），分配 \longcode{shm\_mmap\_ctx} 并调用 \longcode{shm\_mmap\_slot\_ctx(ctx, slot\_id)} 做权限校验与上下文填充；将 ctx 赋给 vma->vm\_private\_data，vma->vm\_ops 设为 \longcode{shm\_get\_vm\_ops()}，映射长度为 \longcode{shm\_slot\_mmap\_size()}。此后该 VMA 上发生的缺页均由 \longcode{shm\_fault} 处理，实现合法区按需映射与 RedZone 拒绝。用户态测试程序 \longcode{test\_redzone\_mmap.c} 及脚本 \longcode{test\_redzone.sh} 验证：mmap 后对合法区读写成功，对 Slot 末尾 RedZone 区访问触发 SIGSEGV。
+
+\section{字符设备与 IOCTL（shm\_device）}
+
+\subsection{设备注册与文件操作}
+
+模块初始化时注册主设备号与字符设备，创建设备类与设备节点（如 \texttt{/dev/shm\_isolation}）。file\_operations 中实现 open、release 与 unlocked\_ioctl（或 compat\_ioctl）；open/release 仅做计数或日志，不分配资源。IOCTL 命令与第三章给出的用户态结构一致：REQUEST\_SLOT 从用户空间拷贝 token 与 subslot\_size，调用 shm\_request\_slot，再将 info 拷贝回用户空间；GET\_SUBSLOT\_ADDR 拷贝 shm\_subslot\_req，调用 shm\_get\_subslot\_addr，成功时将 addr 写回；REGISTER\_SEED/UNREGISTER\_SEED 拷贝 sbase、sseed、pid（0 表示 current->pid），调用对应 API；RELEASE\_SUBSLOT、RELEASE\_SLOT、EXTEND\_SLOT 同理。所有 copy\_from\_user/copy\_to\_user 失败均返回 -EFAULT。
+
+\subsection{并发与锁}
+
+设备层本身不维护额外锁；并发安全由内核 API 内部保证（pool\_lock、Slot 锁、mapping\_lock 等）。多进程同时打开设备、同时请求不同 Slot 或同一 Slot 的不同 Subslot 均可并行；同一 Slot 的元数据更新（如 bitmap、process\_tree）由 Slot 的 rwsem 或相应锁保护。
+
+\section{用户态接口与测试}
+
+\subsection{用户态调用方式与 mmap}
+
+用户态需包含与内核一致的 IOCTL 命令码与结构体定义（如 shm\_slot\_info、shm\_subslot\_req、shm\_seed\_register 等），打开 \texttt{/dev/shm\_isolation} 后按第三章流程调用 ioctl。注意 REQUEST\_SLOT 的入参在不同实现中可能为「单独传 token 与 subslot\_size」或「通过共用结构传递」，当前实现中可从文档或 test\_api.c 确认：若为共用缓冲区，则先写入 token 与 subslot\_size，ioctl 返回后同一缓冲区被填充为 shm\_slot\_info。GET\_SUBSLOT\_ADDR 返回的 addr 在「内核已将该 Slot 映射到当前进程地址空间」的假设下可直接使用。此外，用户态可在 REQUEST\_SLOT 与 REGISTER\_SEED 后对设备文件按偏移（如 \texttt{slot\_id * slot\_size}）调用 mmap，将整个 Slot 映射到进程地址空间，通过缺页按需建立页表；访问 Slot 末尾 RedZone 会触发 SIGSEGV。测试程序 test\_api.c 演示 IOCTL 完整序列；test\_redzone\_mmap.c 与 test\_redzone.sh 演示 mmap 及 RedZone 越界触发 SIGSEGV 的验证。
+
+\subsection{测试与验证要点}
+
+功能测试包括：单进程申请与访问、多进程共享同一 Slot、REGISTER\_SEED 前后 GET\_SUBSLOT\_ADDR 的权限差异、非法 idx 与未注册进程返回 NULL/错误、RELEASE\_SLOT 后原 sbase/sseed 失效等。性能测试可基于 RDTSC 测量 REQUEST\_SLOT、GET\_SUBSLOT\_ADDR 的延迟，与 System V/POSIX 等传统共享内存机制对比。隔离性验证：RedZone 与缺页 Hook 已实现，test\_redzone\_mmap 验证合法区可访问、访问 Slot 末尾 RedZone 会触发 SIGSEGV。
+
+\section{本章小结}
+
+本章按模块给出了系统的具体实现要点：内存池的 SMR 分配策略、Subslot bitmap 与 SVMA 预留；地址映射的稀疏虚拟地址计算、双向红黑树与 SVMA 段管理；访问控制的 process\_tree 与 GET\_SUBSLOT\_ADDR 的权限校验；Slot API 的 REQUEST\_SLOT 全流程、合法索引生成与 RELEASE/EXTEND 行为；缺页处理与 RedZone 的 fault 逻辑及设备 mmap 支持；字符设备与 IOCTL 的对接及用户态使用方式。各模块与第三章系统设计中的架构与接口一一对应，RedZone 与缺页 Hook 已在 MMU 层实现越界拦截，为后续实验与扩展提供实现基础。

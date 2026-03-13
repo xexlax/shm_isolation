@@ -2,6 +2,15 @@
 
 根据 `api.txt` 的功能需求实现的接口函数。
 
+## 主路径与集成说明
+
+**主路径**为设备 IOCTL：`SHM_IOC_REQUEST_SLOT` → 获得 `sbase`/`sseed` → `SHM_IOC_REGISTER_SEED`（注册当前进程对该 slot 的访问权限）→ `SHM_IOC_GET_SUBSLOT_ADDR` 获取第 `idx` 个 sub-slot 的**虚拟地址**。  
+**地址随机化**与**访问权限**已在主路径集成：内核在分配时通过 `shm_map_physical_to_virtual` 将物理页映射到 SVMA 中的稀疏虚拟地址；访问时通过 `shm_check_access(sbase, sseed, pid)` 校验权限后返回虚拟地址，无权限则返回 NULL。
+
+**遗留/实验路径**：`shm_alloc()` / `shm_free()` / `shm_get_address(handle, pid)` 为兼容旧接口保留，当前未接入随机化与权限，返回的是物理地址，仅建议用于实验或兼容；正式使用请走主路径（REQUEST_SLOT + REGISTER_SEED + GET_SUBSLOT_ADDR）。
+
+---
+
 ## 核心数据结构
 
 ### Slot信息结构
@@ -78,8 +87,9 @@ void *shm_get_subslot_addr(u64 sbase, u64 sseed, u32 idx);
 
 **说明**:
 - `idx=0` 返回元数据块地址
-- `idx>0` 返回对应sub-slot地址
-- 如果sub-slot未分配（bitmap中未标记），返回NULL
+- `idx>0` 返回对应 sub-slot 的**虚拟地址**（已做地址随机化，位于 SVMA）
+- 仅当当前进程已通过 `REGISTER_SEED` 注册对该 slot（sbase/sseed）的访问时才会返回非 NULL
+- 如果 sub-slot 未分配（bitmap 中未标记），返回 NULL
 
 **示例**:
 ```c
@@ -291,12 +301,13 @@ shm_release_slot(info.sbase, info.sseed);
 
 ## 待实现功能
 
-1. **异步回收机制**: Sub-slot Lazy释放后的异步回收
-2. **Slot队列管理**: 在元数据块中维护所有Slot队列
-3. **地址随机化**: 当前返回物理地址，待实现随机化映射
-4. **权限控制**: 进程访问权限管理
+1. **异步回收机制**: Sub-slot Lazy 释放后的异步回收
+2. **Slot 队列管理**: 在元数据块中维护所有 Slot 队列
+3. **隔离保护**: RedZone、页表权限与缺页 Hook（越界/未授权访问拦截）
+
+主路径下**地址随机化**与**权限控制**已实现并集成，见上文「主路径与集成说明」。
 
 ---
 
-**最后更新**: 2024-11-10
+**最后更新**: 2025-02
 

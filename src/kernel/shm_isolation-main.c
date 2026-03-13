@@ -22,14 +22,14 @@ static int __init shm_isolation_init(void)
     /* 初始化共享内存池 */
     ret = shm_pool_init();
     if (ret) {
-        pr_err("SHM Isolation: Failed to initialize pool\n");
+        pr_err("SHM Isolation: Failed to initialize pool, err=%d\n", ret);
         return ret;
     }
     
     /* 初始化字符设备 */
     ret = shm_device_init();
     if (ret) {
-        pr_err("SHM Isolation: Failed to initialize device\n");
+        pr_err("SHM Isolation: Failed to initialize device, err=%d\n", ret);
         shm_pool_cleanup();
         return ret;
     }

@@ -11,6 +11,7 @@
 #include <linux/random.h>
 #include <linux/string.h>
 #include <linux/bitmap.h>
+#include <linux/sched.h>
 
 /* 内部函数声明 */
 extern int alloc_contiguous_sublots(u32 count);
@@ -215,16 +216,29 @@ static int generate_valid_indices(struct shm_slot *slot)
         return -ENOMEM;
     }
     
-    /* 生成M个不重复的合法索引 */
+    /* 生成M个不重复的合法索引（限制尝试次数避免软锁） */
     for (i = 0; i < slot->num_valid_sublots; i++) {
+        u32 max_attempts = slot->num_sublots * 2;
+        u32 attempts = 0;
+        
+        cond_resched();
         do {
-            /* 使用seed和i生成哈希值 */
             hash = slot->seed ^ (i * 0x9e3779b9);
             hash = hash ^ (hash >> 16);
             hash = hash ^ (hash >> 8);
             hash = hash ^ (hash >> 4);
             idx = hash % slot->num_sublots;
-        } while (used[idx]);  /* 确保不重复 */
+            if (++attempts >= max_attempts) {
+                /* 哈希冲突过多，退化为线性找第一个未用 */
+                for (idx = 0; idx < slot->num_sublots && used[idx]; idx++)
+                    ;
+                if (idx >= slot->num_sublots) {
+                    kfree(used);
+                    return -EINVAL;
+                }
+                break;
+            }
+        } while (used[idx]);
         
         used[idx] = true;
         slot->valid_indices[i] = idx;
@@ -278,47 +292,27 @@ static bool is_valid_subslot(struct shm_slot *slot, u32 idx)
  */
 static int init_slot_metadata(struct shm_slot *slot)
 {
-    void *metadata;
     size_t bitmap_size;
     u32 num_sublots = slot->num_sublots;
-    int ret;
     
-    /* 第0个sub-slot作为元数据块 */
-    metadata = (char *)slot->base_addr;
-    slot->metadata_block = metadata;
+    /* 元数据块逻辑上为 slot 第 0 个 sub-slot（用户态可见）；内核用独立 bitmap 避免写 vmalloc 触发缺页阻塞 */
+    slot->metadata_block = (char *)slot->base_addr;
     
-    /* 在元数据块中分配bitmap */
-    /* bitmap大小：每个sub-slot需要1位 */
     bitmap_size = BITS_TO_LONGS(num_sublots) * sizeof(unsigned long);
-    
-    /* 确保bitmap大小不超过sub-slot大小 */
     if (bitmap_size > slot->subslot_size) {
         pr_err("SHM: Bitmap too large for metadata block\n");
         return -EINVAL;
     }
     
-    slot->subslot_bitmap = (unsigned long *)metadata;
+    slot->subslot_bitmap = kzalloc(bitmap_size, GFP_KERNEL);
+    if (!slot->subslot_bitmap)
+        return -ENOMEM;
     
-    /* 初始化bitmap：第0个sub-slot（元数据块）标记为已使用
-     * 其他subslot标记为已分配但未使用（可用于用户态分配器）
-     * bitmap语义：1=已使用，0=空闲（可用于分配）
-     */
-    bitmap_zero(slot->subslot_bitmap, num_sublots);
-    set_bit(0, slot->subslot_bitmap);  /* 元数据块始终已使用 */
-    
-    /* 注意：其他subslot初始为0（空闲），表示可以用于用户态分配器分配
-     * 但物理内存已经分配，可以直接访问
-     */
+    /* 第 0 个 sub-slot（元数据块）标记为已使用 */
+    set_bit(0, slot->subslot_bitmap);
     
     pr_info("SHM: Slot %u metadata initialized: %u subslots, bitmap_size=%zu\n",
             slot->slot_id, num_sublots, bitmap_size);
-    
-    /* 生成合法subslot索引（稀疏分配策略） */
-    ret = generate_valid_indices(slot);
-    if (ret < 0) {
-        pr_err("SHM: Failed to generate valid indices for slot %u\n", slot->slot_id);
-        return ret;
-    }
     
     return 0;
 }
@@ -360,14 +354,14 @@ int shm_request_slot(shm_token_t token, u32 subslot_size,
     }
     spin_unlock_irqrestore(&g_shm_pool->pool_lock, flags);
     
-    /* 查找空闲Slot */
-    for (slot_id = 0; slot_id < SHM_MAX_SLOTS; slot_id++) {
+    /* 查找空闲Slot（仅使用 SVMA 内实际可用的 slot 数） */
+    for (slot_id = 0; slot_id < SHM_SVMA_NUM_SLOTS; slot_id++) {
         if (atomic_read(&g_shm_pool->slots[slot_id].refcount) == 0) {
             break;
         }
     }
     
-    if (slot_id >= SHM_MAX_SLOTS)
+    if (slot_id >= SHM_SVMA_NUM_SLOTS)
         return -ENOSPC;
     
     slot = &g_shm_pool->slots[slot_id];
@@ -418,25 +412,33 @@ int shm_request_slot(shm_token_t token, u32 subslot_size,
     atomic_set(&slot->refcount, 1);
     slot->in_free_queue = false;
     
-    /* 将物理subslot映射到SVMA中的slot位置 */
+    /* 先生成合法 subslot 索引，供后续 GET_SUBSLOT_ADDR 等使用；映射循环需要 1:1 到虚拟位置 */
+    ret = generate_valid_indices(slot);
+    if (ret < 0) {
+        shm_free_slot_svma(slot_id);
+        free_contiguous_sublots(subslot_base, num_sublots);
+        atomic_set(&slot->refcount, 0);
+        return ret;
+    }
+    
+    /* 将物理 subslot 按 1:1 映射到 SVMA（循环中让出 CPU 避免软锁） */
     {
         u32 i;
         u64 phys_addr;
         u64 virt_addr;
         
         for (i = 0; i < num_sublots; i++) {
-            /* 获取物理地址 */
+            if (i > 0 && (i % 5) == 0)
+                cond_resched();
             phys_addr = (u64)(uintptr_t)get_subslot_physical_addr(subslot_base + i);
-            
-            /* 映射到SVMA中当前slot的合法subslot位置 */
-            virt_addr = shm_map_physical_to_virtual(phys_addr, seed, slot_id);
+            virt_addr = shm_map_physical_to_virtual_at(phys_addr, seed, slot_id, i);
             if (virt_addr == 0) {
                 pr_err("SHM: Failed to map subslot %u to SVMA\n", i);
-                /* 清理已映射的subslot */
                 for (i = 0; i < num_sublots; i++) {
                     phys_addr = (u64)(uintptr_t)get_subslot_physical_addr(subslot_base + i);
                     shm_unmap_physical(phys_addr);
                 }
+                cleanup_valid_indices(slot);
                 shm_free_slot_svma(slot_id);
                 free_contiguous_sublots(subslot_base, num_sublots);
                 atomic_set(&slot->refcount, 0);
@@ -445,7 +447,7 @@ int shm_request_slot(shm_token_t token, u32 subslot_size,
         }
     }
     
-    /* 初始化元数据块 */
+    /* 初始化元数据块（subslot_bitmap 等），不再在此处调用 generate_valid_indices */
     ret = init_slot_metadata(slot);
     if (ret < 0) {
         free_contiguous_sublots(subslot_base, num_sublots);
@@ -602,6 +604,7 @@ int shm_release_slot(u64 sbase, u64 sseed)
     struct shm_slot *slot;
     unsigned long flags;
     u32 subslot_base;
+    u64 new_seed;
     
     if (!g_shm_pool)
         return -ENODEV;
@@ -626,61 +629,59 @@ int shm_release_slot(u64 sbase, u64 sseed)
         return -EINVAL;
     }
     
+    /* 在持锁外生成新 seed：get_random_bytes() 可能阻塞，不能在 spinlock 下调用 */
+    new_seed = generate_seed();
+    
     spin_lock_irqsave(&g_shm_pool->pool_lock, flags);
     
-    /* 删除Token映射 */
     remove_token_slot(slot->token);
-    
-    /* 释放subslot内存（使用无锁版本，因为已经持有锁） */
     {
         u32 i;
-        for (i = 0; i < slot->num_sublots; i++) {
+        for (i = 0; i < slot->num_sublots; i++)
             clear_bit(subslot_base + i, g_shm_pool->bitmap);
-        }
     }
+    slot->seed = new_seed;
     
-    /* 重随机化seed */
-    slot->seed = generate_seed();
+    spin_unlock_irqrestore(&g_shm_pool->pool_lock, flags);
     
-    /* 清理地址映射 */
+    /* 以下调用会自取锁，不能在已持 pool_lock 时调用，否则死锁 */
     {
         u32 i;
         u64 phys_addr;
-        
         for (i = 0; i < slot->num_sublots; i++) {
             phys_addr = (u64)(uintptr_t)get_subslot_physical_addr(subslot_base + i);
             shm_unmap_physical(phys_addr);
         }
     }
+    shm_free_slot_svma(slot->slot_id);  /* 内部会 spin_lock(pool_lock) */
     
-    /* 释放SVMA中的slot虚拟地址空间 */
-    shm_free_slot_svma(slot->slot_id);
+    spin_lock_irqsave(&g_shm_pool->pool_lock, flags);
     
-    /* 清理Slot状态 */
     slot->base_addr = 0;
     slot->token = 0;
     slot->metadata_block = NULL;
-    slot->subslot_bitmap = NULL;
-    
-    /* 清理合法subslot索引 */
+    if (slot->subslot_bitmap) {
+        kfree(slot->subslot_bitmap);
+        slot->subslot_bitmap = NULL;
+    }
     cleanup_valid_indices(slot);
     
-    /* 清理进程访问权限 */
+    spin_unlock_irqrestore(&g_shm_pool->pool_lock, flags);
+    
     shm_cleanup_slot_access(slot);
+    
+    spin_lock_irqsave(&g_shm_pool->pool_lock, flags);
     
     atomic_set(&slot->refcount, 0);
     
     /* 加入空闲队列 */
-    /* 如果slot在其他队列中（如扩展slot队列），先移除 */
     if (!list_empty(&slot->slot_list)) {
         list_del_init(&slot->slot_list);
     }
-    
     if (!slot->in_free_queue) {
         list_add_tail(&slot->slot_list, &g_shm_pool->free_slot_queue);
         slot->in_free_queue = true;
     }
-    
     atomic_dec(&g_shm_pool->active_slots);
     
     spin_unlock_irqrestore(&g_shm_pool->pool_lock, flags);
@@ -711,14 +712,14 @@ int shm_extend_slot(u64 sbase, u64 sseed, struct shm_slot_info *new_info)
     if (!old_slot)
         return -EINVAL;
     
-    /* 查找空闲Slot */
-    for (slot_id = 0; slot_id < SHM_MAX_SLOTS; slot_id++) {
+    /* 查找空闲Slot（仅使用 SVMA 内实际可用的 slot 数） */
+    for (slot_id = 0; slot_id < SHM_SVMA_NUM_SLOTS; slot_id++) {
         if (atomic_read(&g_shm_pool->slots[slot_id].refcount) == 0) {
             break;
         }
     }
     
-    if (slot_id >= SHM_MAX_SLOTS)
+    if (slot_id >= SHM_SVMA_NUM_SLOTS)
         return -ENOSPC;
     
     new_slot = &g_shm_pool->slots[slot_id];
@@ -750,30 +751,43 @@ int shm_extend_slot(u64 sbase, u64 sseed, struct shm_slot_info *new_info)
     /* 初始化新Slot */
     new_slot->slot_id = slot_id;
     new_slot->seed = seed;
-    new_slot->physical_subslot_base = subslot_base;  /* 保存物理subslot起始ID */
+    new_slot->physical_subslot_base = subslot_base;
     new_slot->subslot_size = old_slot->subslot_size;
     new_slot->num_sublots = num_sublots;
-    new_slot->token = old_slot->token;  /* 使用相同的token */
+    new_slot->token = old_slot->token;
+    INIT_LIST_HEAD(&new_slot->subslot_list);
+    INIT_LIST_HEAD(&new_slot->slot_list);
+    new_slot->process_tree = RB_ROOT;
+    init_rwsem(&new_slot->lock);
+    atomic_set(&new_slot->refcount, 1);
+    new_slot->in_free_queue = false;
     
-    /* 将物理subslot映射到SVMA中的新slot位置 */
+    ret = generate_valid_indices(new_slot);
+    if (ret < 0) {
+        shm_free_slot_svma(slot_id);
+        free_contiguous_sublots(subslot_base, num_sublots);
+        atomic_set(&new_slot->refcount, 0);
+        return ret;
+    }
+    
+    /* 1:1 映射物理 subslot 到 SVMA */
     {
         u32 i;
         u64 phys_addr;
         u64 virt_addr;
         
         for (i = 0; i < num_sublots; i++) {
-            /* 获取物理地址 */
+            if (i > 0 && (i % 5) == 0)
+                cond_resched();
             phys_addr = (u64)(uintptr_t)get_subslot_physical_addr(subslot_base + i);
-            
-            /* 映射到SVMA中新slot的合法subslot位置 */
-            virt_addr = shm_map_physical_to_virtual(phys_addr, seed, slot_id);
+            virt_addr = shm_map_physical_to_virtual_at(phys_addr, seed, slot_id, i);
             if (virt_addr == 0) {
-                pr_err("SHM: Failed to map subslot %u to SVMA\n", i);
-                /* 清理已映射的subslot */
+                pr_err("SHM: Failed to map subslot %u to SVMA (extend)\n", i);
                 for (i = 0; i < num_sublots; i++) {
                     phys_addr = (u64)(uintptr_t)get_subslot_physical_addr(subslot_base + i);
                     shm_unmap_physical(phys_addr);
                 }
+                cleanup_valid_indices(new_slot);
                 shm_free_slot_svma(slot_id);
                 free_contiguous_sublots(subslot_base, num_sublots);
                 atomic_set(&new_slot->refcount, 0);
@@ -782,14 +796,6 @@ int shm_extend_slot(u64 sbase, u64 sseed, struct shm_slot_info *new_info)
         }
     }
     
-    INIT_LIST_HEAD(&new_slot->subslot_list);
-    INIT_LIST_HEAD(&new_slot->slot_list);
-    new_slot->process_tree = RB_ROOT;
-    init_rwsem(&new_slot->lock);
-    atomic_set(&new_slot->refcount, 1);
-    new_slot->in_free_queue = false;
-    
-    /* 初始化元数据块 */
     ret = init_slot_metadata(new_slot);
     if (ret < 0) {
         /* 清理地址映射 */

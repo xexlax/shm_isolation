@@ -39,6 +39,9 @@ KSYMTAB_FUNC(shm_register_seed, "", "");
 KSYMTAB_FUNC(shm_unregister_seed, "", "");
 KSYMTAB_FUNC(shm_check_access, "", "");
 KSYMTAB_FUNC(shm_cleanup_slot_access, "", "");
+KSYMTAB_FUNC(shm_mmap_slot_ctx, "", "");
+KSYMTAB_FUNC(shm_slot_mmap_size, "", "");
+KSYMTAB_FUNC(shm_get_vm_ops, "", "");
 
 SYMBOL_CRC(shm_pool_init, 0x7851be11, "");
 SYMBOL_CRC(shm_pool_cleanup, 0xd272d446, "");
@@ -65,6 +68,9 @@ SYMBOL_CRC(shm_register_seed, 0x34686178, "");
 SYMBOL_CRC(shm_unregister_seed, 0x34686178, "");
 SYMBOL_CRC(shm_check_access, 0xc6d05b0a, "");
 SYMBOL_CRC(shm_cleanup_slot_access, 0xf843f465, "");
+SYMBOL_CRC(shm_mmap_slot_ctx, 0x497b156e, "");
+SYMBOL_CRC(shm_slot_mmap_size, 0x27b873b8, "");
+SYMBOL_CRC(shm_get_vm_ops, 0x1c6a90fd, "");
 
 static const struct modversion_info ____versions[]
 __used __section("__versions") = {
@@ -72,29 +78,31 @@ __used __section("__versions") = {
 	{ 0xdb5c5ac9, "__init_rwsem" },
 	{ 0x092a35a2, "_copy_from_user" },
 	{ 0xd710adbf, "__kmalloc_noprof" },
-	{ 0x690fb1ed, "class_destroy" },
+	{ 0x26a25e1b, "vmalloc_to_page" },
+	{ 0xa1dacb42, "class_destroy" },
 	{ 0xcb8b6ec6, "kfree" },
 	{ 0xf5d8d228, "rb_insert_color" },
 	{ 0xe1e1f979, "_raw_spin_lock_irqsave" },
 	{ 0xd272d446, "__fentry__" },
 	{ 0xe8213e80, "_printk" },
+	{ 0xbd03ed67, "__ref_stack_chk_guard" },
 	{ 0xd272d446, "__stack_chk_fail" },
 	{ 0xd710adbf, "__kmalloc_large_noprof" },
-	{ 0xc9b02247, "const_pcpu_hot" },
-	{ 0xa254dac2, "__free_pages" },
+	{ 0xcf119e7a, "__free_pages" },
 	{ 0x90a48d82, "__ubsan_handle_out_of_bounds" },
 	{ 0xbd03ed67, "page_offset_base" },
-	{ 0xa5782ab4, "cdev_add" },
+	{ 0x8ea73856, "cdev_add" },
+	{ 0x74377813, "vm_insert_page" },
 	{ 0xa59da3c0, "down_write" },
 	{ 0xa59da3c0, "up_write" },
-	{ 0x2035aec5, "device_create" },
-	{ 0x3cd2d66b, "class_create" },
+	{ 0xe486c4b7, "device_create" },
+	{ 0x653aa194, "class_create" },
 	{ 0xbd03ed67, "random_kmalloc_seed" },
 	{ 0xd7a59a65, "vmalloc_noprof" },
+	{ 0x2719b9fa, "const_current_task" },
 	{ 0xf5d8d228, "rb_erase" },
 	{ 0xbd03ed67, "phys_base" },
 	{ 0x81a1a811, "_raw_spin_unlock_irqrestore" },
-	{ 0x27683a56, "memset" },
 	{ 0xd272d446, "__x86_return_thunk" },
 	{ 0x092a35a2, "_copy_to_user" },
 	{ 0x50629d65, "rb_first" },
@@ -102,17 +110,18 @@ __used __section("__versions") = {
 	{ 0xbd03ed67, "vmemmap_base" },
 	{ 0xf1de9e85, "vfree" },
 	{ 0x0bc5fb0d, "unregister_chrdev_region" },
-	{ 0x5d1ebb98, "device_destroy" },
+	{ 0x1595e410, "device_destroy" },
 	{ 0x23f25c0a, "__dynamic_pr_debug" },
-	{ 0xe18fddbc, "__kmalloc_cache_noprof" },
-	{ 0x6077a174, "alloc_pages_noprof" },
+	{ 0xc064623f, "__kmalloc_cache_noprof" },
+	{ 0x7851be11, "__SCT__cond_resched" },
+	{ 0xc257fae0, "alloc_pages_noprof" },
 	{ 0x224a53e7, "get_random_bytes" },
 	{ 0xe4de56b4, "__ubsan_handle_load_invalid_value" },
 	{ 0xa59da3c0, "up_read" },
-	{ 0xc130cdce, "cdev_init" },
-	{ 0xfc961df9, "kmalloc_caches" },
-	{ 0x0537a61b, "cdev_del" },
-	{ 0xd268ca91, "module_layout" },
+	{ 0xd5f66efd, "cdev_init" },
+	{ 0xfaabfe5e, "kmalloc_caches" },
+	{ 0x4e54d6ac, "cdev_del" },
+	{ 0xbebe66ff, "module_layout" },
 };
 
 static const u32 ____version_ext_crcs[]
@@ -121,29 +130,31 @@ __used __section("__version_ext_crcs") = {
 	0xdb5c5ac9,
 	0x092a35a2,
 	0xd710adbf,
-	0x690fb1ed,
+	0x26a25e1b,
+	0xa1dacb42,
 	0xcb8b6ec6,
 	0xf5d8d228,
 	0xe1e1f979,
 	0xd272d446,
 	0xe8213e80,
+	0xbd03ed67,
 	0xd272d446,
 	0xd710adbf,
-	0xc9b02247,
-	0xa254dac2,
+	0xcf119e7a,
 	0x90a48d82,
 	0xbd03ed67,
-	0xa5782ab4,
+	0x8ea73856,
+	0x74377813,
 	0xa59da3c0,
 	0xa59da3c0,
-	0x2035aec5,
-	0x3cd2d66b,
+	0xe486c4b7,
+	0x653aa194,
 	0xbd03ed67,
 	0xd7a59a65,
+	0x2719b9fa,
 	0xf5d8d228,
 	0xbd03ed67,
 	0x81a1a811,
-	0x27683a56,
 	0xd272d446,
 	0x092a35a2,
 	0x50629d65,
@@ -151,17 +162,18 @@ __used __section("__version_ext_crcs") = {
 	0xbd03ed67,
 	0xf1de9e85,
 	0x0bc5fb0d,
-	0x5d1ebb98,
+	0x1595e410,
 	0x23f25c0a,
-	0xe18fddbc,
-	0x6077a174,
+	0xc064623f,
+	0x7851be11,
+	0xc257fae0,
 	0x224a53e7,
 	0xe4de56b4,
 	0xa59da3c0,
-	0xc130cdce,
-	0xfc961df9,
-	0x0537a61b,
-	0xd268ca91,
+	0xd5f66efd,
+	0xfaabfe5e,
+	0x4e54d6ac,
+	0xbebe66ff,
 };
 static const char ____version_ext_names[]
 __used __section("__version_ext_names") =
@@ -169,29 +181,31 @@ __used __section("__version_ext_names") =
 	"__init_rwsem\0"
 	"_copy_from_user\0"
 	"__kmalloc_noprof\0"
+	"vmalloc_to_page\0"
 	"class_destroy\0"
 	"kfree\0"
 	"rb_insert_color\0"
 	"_raw_spin_lock_irqsave\0"
 	"__fentry__\0"
 	"_printk\0"
+	"__ref_stack_chk_guard\0"
 	"__stack_chk_fail\0"
 	"__kmalloc_large_noprof\0"
-	"const_pcpu_hot\0"
 	"__free_pages\0"
 	"__ubsan_handle_out_of_bounds\0"
 	"page_offset_base\0"
 	"cdev_add\0"
+	"vm_insert_page\0"
 	"down_write\0"
 	"up_write\0"
 	"device_create\0"
 	"class_create\0"
 	"random_kmalloc_seed\0"
 	"vmalloc_noprof\0"
+	"const_current_task\0"
 	"rb_erase\0"
 	"phys_base\0"
 	"_raw_spin_unlock_irqrestore\0"
-	"memset\0"
 	"__x86_return_thunk\0"
 	"_copy_to_user\0"
 	"rb_first\0"
@@ -202,6 +216,7 @@ __used __section("__version_ext_names") =
 	"device_destroy\0"
 	"__dynamic_pr_debug\0"
 	"__kmalloc_cache_noprof\0"
+	"__SCT__cond_resched\0"
 	"alloc_pages_noprof\0"
 	"get_random_bytes\0"
 	"__ubsan_handle_load_invalid_value\0"
@@ -215,4 +230,4 @@ __used __section("__version_ext_names") =
 MODULE_INFO(depends, "");
 
 
-MODULE_INFO(srcversion, "3A10FC744459F5FA04B8881");
+MODULE_INFO(srcversion, "356FD3057E98FB289B5C275");

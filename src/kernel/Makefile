@@ -3,7 +3,7 @@
 obj-m += shm_isolation.o
 
 shm_isolation-objs := shm_pool.o shm_allocator.o shm_api.o shm_device.o \
-                      shm_mapping.o shm_access_control.o shm_isolation-main.o
+                      shm_mapping.o shm_access_control.o shm_fault.o shm_isolation-main.o
 
 # 内核源码路径（根据实际情况修改）
 KERNELDIR ?= /lib/modules/$(shell uname -r)/build

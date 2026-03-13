@@ -4,4 +4,5 @@
 ./shm_device.o
 ./shm_mapping.o
 ./shm_access_control.o
+./shm_fault.o
 ./shm_isolation-main.o

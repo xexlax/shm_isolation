@@ -274,22 +274,22 @@ u64 shm_map_physical_to_virtual(u64 physical_addr, u64 seed, u32 target_slot_id)
     /* 选择目标slot */
     if (target_slot_id == UINT_MAX) {
         /* 随机选择slot（确保slot存在且活跃） */
-        slot_id = hash % SHM_MAX_SLOTS;
+        slot_id = hash % SHM_SVMA_NUM_SLOTS;
         
-        /* 查找一个活跃的slot（最多尝试SHM_MAX_SLOTS次） */
+        /* 查找一个活跃的slot（最多尝试 SHM_SVMA_NUM_SLOTS 次） */
         {
             u32 attempts = 0;
-            while (attempts < SHM_MAX_SLOTS) {
+            while (attempts < SHM_SVMA_NUM_SLOTS) {
                 target_slot = find_slot_by_id(slot_id);
                 if (target_slot && atomic_read(&target_slot->refcount) > 0 &&
                     target_slot->valid_bitmap) {
                     break;  /* 找到活跃slot */
                 }
-                slot_id = (slot_id + 1) % SHM_MAX_SLOTS;
+                slot_id = (slot_id + 1) % SHM_SVMA_NUM_SLOTS;
                 attempts++;
             }
             
-            if (attempts >= SHM_MAX_SLOTS || !target_slot ||
+            if (attempts >= SHM_SVMA_NUM_SLOTS || !target_slot ||
                 atomic_read(&target_slot->refcount) == 0) {
                 pr_warn("SHM: No active slot found for mapping\n");
                 return 0;
@@ -350,6 +350,42 @@ u64 shm_map_physical_to_virtual(u64 physical_addr, u64 seed, u32 target_slot_id)
     pr_debug("SHM: Mapped phys=0x%llx to virt=0x%llx (slot=%u, subslot=%u)\n",
              physical_addr, virtual_addr, slot_id, subslot_idx);
     
+    return virtual_addr;
+}
+
+/**
+ * 将物理地址映射到 SVMA 中指定 slot 的指定 subslot 位置（1:1 初始化用）
+ * 不依赖 valid_bitmap，用于 slot 申请时的初始映射。
+ */
+u64 shm_map_physical_to_virtual_at(u64 physical_addr, u64 seed, u32 slot_id, u32 subslot_idx)
+{
+    u64 virtual_addr;
+    unsigned long flags;
+    int ret;
+    struct shm_slot *slot;
+
+    if (!g_shm_pool)
+        return 0;
+    slot = find_slot_by_id(slot_id);
+    if (!slot || subslot_idx >= slot->num_sublots)
+        return 0;
+
+    virtual_addr = calculate_sparse_virtual_addr(physical_addr, seed, slot_id, subslot_idx);
+    if (virtual_addr == 0)
+        return 0;
+
+    spin_lock_irqsave(&mapping_lock, flags);
+    ret = insert_physical_mapping(physical_addr, virtual_addr, slot_id, subslot_idx);
+    if (ret < 0) {
+        spin_unlock_irqrestore(&mapping_lock, flags);
+        return 0;
+    }
+    ret = insert_virtual_mapping(virtual_addr, physical_addr, slot_id, subslot_idx);
+    if (ret < 0) {
+        spin_unlock_irqrestore(&mapping_lock, flags);
+        return 0;
+    }
+    spin_unlock_irqrestore(&mapping_lock, flags);
     return virtual_addr;
 }
 
@@ -481,7 +517,7 @@ u64 shm_alloc_slot_svma(u32 slot_id)
     unsigned long flags;
     u64 slot_svma_base;
     
-    if (!g_shm_pool || !g_shm_pool->svma_base || slot_id >= SHM_MAX_SLOTS)
+    if (!g_shm_pool || !g_shm_pool->svma_base || slot_id >= SHM_SVMA_NUM_SLOTS)
         return 0;
     
     spin_lock_irqsave(&g_shm_pool->pool_lock, flags);
@@ -512,7 +548,7 @@ void shm_free_slot_svma(u32 slot_id)
 {
     unsigned long flags;
     
-    if (!g_shm_pool || !g_shm_pool->svma_bitmap || slot_id >= SHM_MAX_SLOTS)
+    if (!g_shm_pool || !g_shm_pool->svma_bitmap || slot_id >= SHM_SVMA_NUM_SLOTS)
         return;
     
     spin_lock_irqsave(&g_shm_pool->pool_lock, flags);
